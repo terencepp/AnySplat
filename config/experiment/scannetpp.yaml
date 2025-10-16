@@ -17,9 +17,10 @@ model:
     intrinsics_embed_loc: encoder
     intrinsics_embed_type: token
     pretrained_weights: ''
-    voxel_size: 0.002
     pred_pose: true
     anchor_feat_dim: 128
+    voxel_size: 0.002
+    voxelize: false
     gs_prune: false # ablate: opacity loss
     pred_head_type: depth
     freeze_backbone: false
@@ -27,7 +28,6 @@ model:
     render_conf: false
     conf_threshold: 0.1
     freeze_module: patch_embed
-    voxelize: true
     intermediate_layer_idx: [4, 11, 17, 23]
     
 dataset:

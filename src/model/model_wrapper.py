@@ -212,7 +212,8 @@ class ModelWrapper(LightningModule):
         target_gt = (batch["context"]["image"] + 1) / 2
         scene_scale = infos["scene_scale"]
         self.log("train/scene_scale", infos["scene_scale"])
-        self.log("train/voxelize_ratio", infos["voxelize_ratio"])
+        self.log("train/gaussian_ratio", infos["gaussian_ratio"])
+        self.log("train/gaussian_count", infos["gaussian_count"])
 
         # Compute metrics.
         psnr_probabilistic = compute_psnr(
@@ -478,8 +479,9 @@ class ModelWrapper(LightningModule):
         pred_context_pose, distill_infos = encoder_output.pred_context_pose, encoder_output.distill_infos
         infos = encoder_output.infos
 
-        GS_num = infos['voxelize_ratio'] * (h*w*v)
+        GS_num = infos['gaussian_count']
         self.log("val/GS_num", GS_num)
+        self.log("val/gaussian_ratio", infos["gaussian_ratio"])
         
         num_context_views = pred_context_pose['extrinsic'].shape[1]
         num_target_views = batch["target"]["extrinsics"].shape[1]

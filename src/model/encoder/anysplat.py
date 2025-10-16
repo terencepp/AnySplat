@@ -114,6 +114,8 @@ class EncoderAnySplatCfg:
     conf_threshold: float = 0.1
     intermediate_layer_idx: Optional[List[int]] = None
     voxelize: bool = False
+    refine_hidden_dim: int = 128
+    refine_steps: int = 3
 
 
 def rearrange_head(feat, patch_size, H, W):
@@ -122,6 +124,43 @@ def rearrange_head(feat, patch_size, H, W):
     feat = F.pixel_shuffle(feat, patch_size)  # B,D,H,W
     feat = rearrange(feat, "b d h w -> b (h w) d")
     return feat
+
+
+class IterativeGaussianRefiner(nn.Module):
+    def __init__(self, feature_dim: int, hidden_dim: int, num_steps: int) -> None:
+        super().__init__()
+        self.num_steps = num_steps
+        self.update_layer = nn.Sequential(
+            nn.Linear(feature_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, feature_dim),
+        )
+
+    def forward(
+        self,
+        means: Tensor,
+        features: Tensor,
+        valid_mask: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        if self.num_steps <= 0:
+            return means, features
+
+        mask_bool = valid_mask.unsqueeze(-1)
+        mask_float = mask_bool.to(means.dtype)
+
+        refined_means = means
+        refined_features = features
+        for _ in range(self.num_steps):
+            update_input = torch.cat([refined_means, refined_features], dim=-1)
+            update_input = update_input * mask_float
+            delta = self.update_layer(update_input) * mask_float
+            delta_means, delta_features = delta.split((3, delta.shape[-1] - 3), dim=-1)
+            refined_means = refined_means + delta_means
+            refined_features = refined_features + delta_features
+
+        refined_means = torch.where(mask_bool, refined_means, means)
+        refined_features = torch.where(mask_bool, refined_features, features)
+        return refined_means, refined_features
 
 
 class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
@@ -213,6 +252,13 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
             features=head_params.feature_dim,
         )
 
+        refine_feature_dim = 3 + (self.raw_gs_dim - 1)
+        self.gaussian_refiner = IterativeGaussianRefiner(
+            refine_feature_dim,
+            cfg.refine_hidden_dim,
+            cfg.refine_steps,
+        )
+
     def map_pdf_to_opacity(
         self,
         pdf: Float[Tensor, " *batch"],
@@ -276,52 +322,50 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
     def pad_tensor_list(self, tensor_list, pad_shape, value=0.0):
         padded = []
+        masks = []
+        max_len = pad_shape[0]
         for t in tensor_list:
-            pad_len = pad_shape[0] - t.shape[0]
+            length = t.shape[0]
+            pad_len = max_len - length
             if pad_len > 0:
                 padding = torch.full(
                     (pad_len, *t.shape[1:]), value, device=t.device, dtype=t.dtype
                 )
                 t = torch.cat([t, padding], dim=0)
             padded.append(t)
-        return torch.stack(padded)
+            mask = torch.zeros((max_len,), device=t.device, dtype=torch.bool)
+            mask[:length] = True
+            masks.append(mask)
+        return torch.stack(padded), torch.stack(masks)
 
     def voxelizaton_with_fusion(self, img_feat, pts3d, voxel_size, conf=None):
-        # img_feat: B*V, C, H, W
-        # pts3d: B*V, 3, H, W
+        # img_feat: V, C, H, W
+        # pts3d: V, 3, H, W
         V, C, H, W = img_feat.shape
         pts3d_flatten = pts3d.permute(0, 2, 3, 1).flatten(0, 2)
 
         voxel_indices = (pts3d_flatten / voxel_size).round().int()  # [B*V*N, 3]
-        unique_voxels, inverse_indices, counts = torch.unique(
+        _, inverse_indices, _ = torch.unique(
             voxel_indices, dim=0, return_inverse=True, return_counts=True
         )
 
-        # Flatten confidence scores and features
-        conf_flat = conf.flatten()  # [B*V*N]
-        anchor_feats_flat = img_feat.permute(0, 2, 3, 1).flatten(0, 2)  # [B*V*N, ...]
+        if conf is not None:
+            conf_flat = conf.flatten()  # [B*V*N]
+        else:
+            conf_flat = torch.ones((pts3d_flatten.shape[0],), device=pts3d.device)
 
-        # Compute softmax weights per voxel
+        anchor_feats_flat = img_feat.permute(0, 2, 3, 1).flatten(0, 2)
+
         conf_voxel_max, _ = scatter_max(conf_flat, inverse_indices, dim=0)
         conf_exp = torch.exp(conf_flat - conf_voxel_max[inverse_indices])
-        voxel_weights = scatter_add(
-            conf_exp, inverse_indices, dim=0
-        )  # [num_unique_voxels]
-        weights = (conf_exp / (voxel_weights[inverse_indices] + 1e-6)).unsqueeze(
-            -1
-        )  # [B*V*N, 1]
+        voxel_weights = scatter_add(conf_exp, inverse_indices, dim=0)
+        weights = (conf_exp / (voxel_weights[inverse_indices] + 1e-6)).unsqueeze(-1)
 
-        # Compute weighted average of positions and features
         weighted_pts = pts3d_flatten * weights
-        weighted_feats = anchor_feats_flat.squeeze(1) * weights
+        weighted_feats = anchor_feats_flat * weights
 
-        # Aggregate per voxel
-        voxel_pts = scatter_add(
-            weighted_pts, inverse_indices, dim=0
-        )  # [num_unique_voxels, 3]
-        voxel_feats = scatter_add(
-            weighted_feats, inverse_indices, dim=0
-        )  # [num_unique_voxels, feat_dim]
+        voxel_pts = scatter_add(weighted_pts, inverse_indices, dim=0)
+        voxel_feats = scatter_add(weighted_feats, inverse_indices, dim=0)
 
         return voxel_pts, voxel_feats
 
@@ -455,42 +499,70 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
         pts_flat = pts_all.flatten(2, 3)
         scene_scale = pts_flat.norm(dim=-1).mean().clip(min=1e-8)
 
-        anchor_feats, conf = out[:, :, : self.raw_gs_dim], out[:, :, self.raw_gs_dim]
+        anchor_feats = out[:, :, : self.raw_gs_dim]
+        conf = out[:, :, self.raw_gs_dim] if out.shape[2] > self.raw_gs_dim else None
 
         neural_feats_list, neural_pts_list = [], []
         if self.cfg.voxelize:
             for b_i in range(b):
+                sample_conf = conf[b_i] if conf is not None else None
                 neural_pts, neural_feats = self.voxelizaton_with_fusion(
                     anchor_feats[b_i],
                     pts_all[b_i].permute(0, 3, 1, 2).contiguous(),
                     self.voxel_size,
-                    conf=conf[b_i],
+                    conf=sample_conf,
                 )
                 neural_feats_list.append(neural_feats)
                 neural_pts_list.append(neural_pts)
         else:
             for b_i in range(b):
+                valid_mask_i = conf_valid_mask[b_i]
                 neural_feats_list.append(
-                    anchor_feats[b_i].permute(0, 2, 3, 1)[conf_valid_mask[b_i]]
+                    anchor_feats[b_i].permute(0, 2, 3, 1)[valid_mask_i]
                 )
-                neural_pts_list.append(pts_all[b_i][conf_valid_mask[b_i]])
+                neural_pts_list.append(pts_all[b_i][valid_mask_i])
 
-        max_voxels = max(f.shape[0] for f in neural_feats_list)
-        neural_feats = self.pad_tensor_list(
-            neural_feats_list, (max_voxels,), value=-1e10
+        max_gaussians = max(feats.shape[0] for feats in neural_feats_list)
+        neural_feats, valid_mask = self.pad_tensor_list(
+            neural_feats_list, (max_gaussians,), value=-1e10
         )
 
-        neural_pts = self.pad_tensor_list(
-            neural_pts_list, (max_voxels,), -1e4
-        )  # -1 == invalid voxel
+        neural_pts, _ = self.pad_tensor_list(
+            neural_pts_list, (max_gaussians,), value=0.0
+        )
+
+        densities = torch.where(
+            valid_mask,
+            neural_feats[..., 0].sigmoid(),
+            torch.zeros_like(neural_feats[..., 0]),
+        )
+        raw_gaussians = torch.where(
+            valid_mask.unsqueeze(-1),
+            neural_feats[..., 1:],
+            torch.zeros_like(neural_feats[..., 1:]),
+        )
+        neural_pts = torch.where(
+            valid_mask.unsqueeze(-1),
+            neural_pts,
+            torch.zeros_like(neural_pts),
+        )
+
+        neural_pts, raw_gaussians = self.gaussian_refiner(
+            neural_pts,
+            raw_gaussians,
+            valid_mask,
+        )
 
         depths = neural_pts[..., -1].unsqueeze(-1)
-        densities = neural_feats[..., 0].sigmoid()
 
         assert len(densities.shape) == 2, "the shape of densities should be (B, N)"
-        assert neural_pts.shape[1] > 1, "the number of voxels should be greater than 1"
+        assert neural_pts.shape[1] > 1, "the number of gaussians should be greater than 1"
 
-        opacity = self.map_pdf_to_opacity(densities, global_step).squeeze(-1)
+        opacity = torch.where(
+            valid_mask,
+            self.map_pdf_to_opacity(densities, global_step),
+            torch.zeros_like(densities),
+        )
         if self.cfg.opacity_conf:
             shift = torch.quantile(depth_conf, self.cfg.conf_threshold)
             opacity = opacity * torch.sigmoid(depth_conf - shift)[
@@ -520,10 +592,14 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
             neural_pts = neural_pts[gaussian_usage].view(b, -1, 3).contiguous()
             depths = depths[gaussian_usage].view(b, -1, 1).contiguous()
-            neural_feats = (
-                neural_feats[gaussian_usage].view(b, -1, self.raw_gs_dim).contiguous()
+            raw_gaussians = (
+                raw_gaussians[gaussian_usage]
+                .view(b, -1, self.raw_gs_dim - 1)
+                .contiguous()
             )
+            densities = densities[gaussian_usage].view(b, -1).contiguous()
             opacity = opacity[gaussian_usage].view(b, -1).contiguous()
+            valid_mask = torch.ones_like(opacity, dtype=torch.bool)
 
             print(
                 f"finally pruned {gaussian_usage.shape[1] - neural_pts.shape[1]} gaussians out of {gaussian_usage.shape[1]}"
@@ -533,7 +609,7 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
             neural_pts,
             depths,
             opacity,
-            neural_feats[..., 1:].squeeze(2),
+            raw_gaussians,
         )
 
         if visualization_dump is not None:
@@ -546,10 +622,13 @@ class EncoderAnySplat(Encoder[EncoderAnySplatCfg]):
 
         infos = {}
         infos["scene_scale"] = scene_scale
-        infos["voxelize_ratio"] = densities.shape[1] / (h * w * v)
+        gaussian_counts = valid_mask.sum(dim=1).float()
+        total_pixels = float(h * w * v)
+        infos["gaussian_count"] = gaussian_counts.mean().item()
+        infos["gaussian_ratio"] = (gaussian_counts / total_pixels).mean().item()
 
         print(
-            f"scene scale: {scene_scale:.3f}, pixel-wise num: {h*w*v}, after voxelize: {neural_pts.shape[1]}, voxelize ratio: {infos['voxelize_ratio']:.3f}"
+            f"scene scale: {scene_scale:.3f}, pixel-wise num: {h*w*v}, kept gaussians: {infos['gaussian_count']:.0f}, gaussian ratio: {infos['gaussian_ratio']:.3f}"
         )
         print(
             f"Gaussians attributes: \n"
