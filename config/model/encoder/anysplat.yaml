@@ -32,14 +32,17 @@ gs_params_head_type: dpt_gs
 pose_free: true
 pretrained_weights: ""
 scale_align: false
-
 voxel_size: 0.001
+voxelize: false
+
 n_offsets: 2
 anchor_feat_dim: 83 # 32
 add_view: false
 color_attr: 3D # 3D or RGB
 mlp_type: unified
 scaffold: true
+refine_hidden_dim: 256
+refine_steps: 3
 
 # unet3d:
 #   # lifter_params:
